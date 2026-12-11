@@ -6,6 +6,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    println!("cargo:rustc-check-cfg=cfg(pgo_generate)");
+    if std::env::var("CARGO_ENCODED_RUSTFLAGS")
+        .is_ok_and(|flags| flags.split('\x1f').any(|arg| arg.starts_with("-Cprofile-generate=")))
+    {
+        println!("cargo:rustc-cfg=pgo_generate");
+    }
     let mut build = cc::Build::new();
     build
         .cpp(true)

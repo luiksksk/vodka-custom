@@ -14678,6 +14678,16 @@ impl Host {
             let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(p.hwnd)).as_bool() };
             if !alive {
                 tracing::error!(hwnd = ?p.hwnd, "present: game window handle is no longer valid; exiting");
+                // ExitProcess bypasses the LLVM runtime's atexit writer on Windows.
+                #[cfg(pgo_generate)]
+                {
+                    unsafe extern "C" {
+                        fn __llvm_profile_dump() -> std::ffi::c_int;
+                    }
+                    // SAFETY: linked by rustc for the instrumented build only.
+                    let status = unsafe { __llvm_profile_dump() };
+                    tracing::info!(status, "PGO profile dump on window close");
+                }
                 std::process::exit(1);
             }
         }

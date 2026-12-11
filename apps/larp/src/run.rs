@@ -20,6 +20,13 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    // NVIDIA also embeds mimalloc. Keep its arenas out of the low 4 GiB
+    // needed by 32-bit XMem allocations, just like our own (.cargo/config.toml).
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let (true, None) = (execute, std::env::var_os("MIMALLOC_ARENA_RESERVE")) {
+        // SAFETY: Windows supports changing the process environment across threads.
+        unsafe { std::env::set_var("MIMALLOC_ARENA_RESERVE", "4096MiB") };
+    }
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;

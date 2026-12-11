@@ -3,3 +3,7 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+# Keep Rust mimalloc arenas above the 32-bit graphics range from the first
+# allocation. The value is in KiB. See run.rs for the driver allocator.
+CXXFLAGS_x86_64_pc_windows_msvc = "/DMI_DEFAULT_ARENA_RESERVE=4194304"

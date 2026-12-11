@@ -2272,7 +2272,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let posts = post_asks(d);
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
-            size_job(ready, &mut job);
+            size_job(ready, &mut job, false);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
@@ -2448,7 +2448,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
-            size_job(ready, &mut job);
+            size_job(ready, &mut job, true);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
             jobs.push(job);
@@ -2765,7 +2765,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
-fn size_job(ready: &Ready, job: &mut Job) {
+fn size_job(ready: &Ready, job: &mut Job, rehydrate: bool) {
     let stand_in = ready.empty_gpu;
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
@@ -2778,7 +2778,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let inputs = host_inputs(job.top, rehydrate, job.flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
@@ -2924,29 +2924,46 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// How `LARP_RT_FAST_TRACE` applies the traversal preference.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastTraceMode {
+    Off,
+    /// The TLAS and the static bottom levels of rehydrates, which live in
+    /// [`Slab`]s the host sizes.
+    TlasAndStatic,
+    All,
+}
+
+/// `LARP_RT_FAST_TRACE`: `0`/`off` leaves every build as the title asked,
+/// `all` (or `blas`) promotes every static structure, and the default promotes
+/// the TLAS and the static bottom levels of rehydrates.
+fn fast_trace_mode() -> FastTraceMode {
+    static MODE: std::sync::OnceLock<FastTraceMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
+        Some("0" | "off") => FastTraceMode::Off,
+        Some("all" | "blas") => FastTraceMode::All,
+        _ => FastTraceMode::TlasAndStatic,
+    })
+}
+
 /// Keep the traversal preference consistent between sizing, builds and updates.
-/// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
-/// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
-/// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
-/// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
-fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Mode {
-        Off,
-        TlasOnly,
-        All,
-    }
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-        Some("0" | "off") => Mode::Off,
-        Some("all" | "blas") => Mode::All,
-        _ => Mode::TlasOnly,
-    });
+/// Default promotes the TLAS and static rehydrate BLASes: forcing `PREFER_FAST_TRACE`
+/// on a build's static BLAS inflates its size by ~1.47x on NVIDIA, and copies into
+/// the title's fixed pool slots are refused then, leaving holes in RT shadows
+/// (issue #66). A rehydrate's BLAS is never copied into those slots: it lives in a
+/// [`Slab`] the host sizes from this same prebuild. Set `LARP_RT_FAST_TRACE=all`
+/// to opt back into promoting every static BLAS or `0`/`off` to disable.
+fn fast_trace_flags(top: bool, rehydrate: bool, flags: u32) -> u32 {
+    fast_trace_flags_with(fast_trace_mode(), top, rehydrate, flags)
+}
+
+/// [`fast_trace_flags`] in `mode`.
+fn fast_trace_flags_with(mode: FastTraceMode, top: bool, rehydrate: bool, flags: u32) -> u32 {
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
     let promote = match mode {
-        Mode::Off => false,
-        Mode::TlasOnly => top,
-        Mode::All => top || flags & allow_update == 0,
+        FastTraceMode::Off => false,
+        FastTraceMode::TlasAndStatic => top || (rehydrate && flags & allow_update == 0),
+        FastTraceMode::All => top || flags & allow_update == 0,
     };
     if promote {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
@@ -2984,10 +3001,56 @@ mod compaction_tests {
     }
 }
 
+#[cfg(test)]
+mod fast_trace_tests {
+    use super::{
+        ALLOW_COMPACTION, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE, FastTraceMode,
+        fast_trace_flags_with,
+    };
+
+    #[test]
+    fn a_static_rehydrate_blas_takes_the_traversal_preference_but_a_build_blas_does_not() {
+        let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        // The default mode: a rehydrate's static BLAS (host-sized slab) is promoted...
+        let rehydrated = fast_trace_flags_with(FastTraceMode::TlasAndStatic, false, true, 0);
+        assert_eq!(rehydrated, fast_trace);
+        // ...while a build's BLAS (the title's fixed pool) keeps the title's flags.
+        assert_eq!(fast_trace_flags_with(FastTraceMode::TlasAndStatic, false, false, 0), 0);
+        // `PREFER_FAST_BUILD` is replaced by `PREFER_FAST_TRACE`, never both.
+        let promoted = fast_trace_flags_with(FastTraceMode::TlasAndStatic, false, true, fast_build);
+        assert_eq!(promoted & fast_trace, fast_trace);
+        assert_eq!(promoted & fast_build, 0);
+        // A rehydrate that takes updates is left as the title asked.
+        assert_eq!(
+            fast_trace_flags_with(FastTraceMode::TlasAndStatic, false, true, allow_update),
+            allow_update
+        );
+        // The TLAS is promoted in every mode that promotes anything.
+        assert_eq!(
+            fast_trace_flags_with(FastTraceMode::TlasAndStatic, true, false, fast_build) & fast_trace,
+            fast_trace
+        );
+        // `0`/`off` leaves everything alone; `all` promotes a build's static BLAS too.
+        assert_eq!(fast_trace_flags_with(FastTraceMode::Off, false, true, fast_build), fast_build);
+        assert_eq!(
+            fast_trace_flags_with(FastTraceMode::All, false, false, 0) & fast_trace,
+            fast_trace
+        );
+        // Other flags (compaction) are kept untouched when nothing is promoted.
+        let flags = ALLOW_COMPACTION | fast_build;
+        assert_eq!(fast_trace_flags_with(FastTraceMode::TlasAndStatic, false, false, flags), flags);
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
     top: bool,
+    rehydrate: bool,
     flags: u32,
     count: u32,
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
@@ -2999,7 +3062,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(top, flags) as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(top, rehydrate, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -3049,7 +3112,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let inputs = host_inputs(h.top, false, h.flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -3610,7 +3673,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 flags &= !ALLOW_COMPACTION;
             }
             let instance_descs = instances.map_or(0, |t| t.0);
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            let inputs = host_inputs(job.top, rehydrate, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the

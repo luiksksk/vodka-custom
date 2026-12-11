@@ -45,6 +45,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicU64, AtomicUsize,
@@ -436,6 +437,327 @@ fn invalidate_indexed(name: &str) {
     }
 }
 
+/// The archive's files and records: `blobs.pack` (a magic, then each blob's
+/// record appended) and `blobs.idx` (an entry each), beside the loose
+/// entries (`blobs/<xx>/<rest>`), which are still read and still written when
+/// the archive cannot be.
+const PACK_FILE: &str = "blobs.pack";
+const PACK_IDX_FILE: &str = "blobs.idx";
+const PACK_MAGIC: &[u8; 8] = b"VICPKB01";
+const PACK_IDX_MAGIC: &[u8; 8] = b"VICPKI01";
+/// A record: its magic, the key, the blob's length and CRC-32, then the blob.
+const PACK_REC_MAGIC: &[u8; 4] = b"PKS0";
+const PACK_REC_HEADER: usize = 4 + 16 + 4 + 4;
+/// An index entry: the key, the record's offset, the blob's length and its
+/// CRC-32.
+const PACK_IDX_ENTRY: usize = 16 + 8 + 4 + 4;
+
+/// Where one blob is in `blobs.pack`.
+#[derive(Clone, Copy)]
+struct PackLoc {
+    offset: u64,
+    len: u32,
+    crc32: u32,
+}
+
+/// What a lookup in the archive found.
+enum PackRead {
+    /// The blob, from a record that verified.
+    Blob(Arc<[u8]>),
+    /// No record of the key.
+    Miss,
+    /// A record that does not verify (its key, length or CRC-32).
+    Damaged,
+}
+
+/// What appending to the archive did.
+enum PackStore {
+    /// The record and its index entry are written.
+    Stored,
+    /// The key has a record already and this write did not replace it.
+    AlreadyThere,
+    /// A name that is not 32 hex digits or a blob over 4 GiB: not for the
+    /// archive, the loose file is written as before.
+    Unsupported,
+}
+
+/// The archive's writer: the file handles and the lengths written so far,
+/// held only over an append.
+struct PackWriter {
+    pack: std::fs::File,
+    idx: std::fs::File,
+    pack_len: u64,
+    idx_len: u64,
+}
+
+/// `blobs.pack` and its index: looked up by key, appended to by the writers.
+struct Pack {
+    index: Mutex<HashMap<[u8; 16], PackLoc>>,
+    writer: Mutex<PackWriter>,
+    read: std::fs::File,
+}
+
+impl Pack {
+    /// Opens the archive in `dir`, or makes it. A torn last index entry is
+    /// cut off, and entries the pack's length cannot hold are not read. The
+    /// next append writes over a record a kill cut short (the index never
+    /// named it).
+    fn open(dir: &Path) -> Option<Pack> {
+        let pack_path = dir.join(PACK_FILE);
+        let idx_path = dir.join(PACK_IDX_FILE);
+        let mut pack = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&pack_path)
+            .ok()?;
+        let mut pack_len = pack.metadata().ok()?.len();
+        let mut pack_valid = false;
+        if pack_len >= PACK_MAGIC.len() as u64 {
+            let mut magic = [0u8; 8];
+            if pack.read_exact(&mut magic).is_ok() && &magic == PACK_MAGIC {
+                pack_valid = true;
+            }
+        }
+        if !pack_valid {
+            pack.set_len(0).ok()?;
+            pack.seek(SeekFrom::Start(0)).ok()?;
+            pack.write_all(PACK_MAGIC).ok()?;
+            pack_len = PACK_MAGIC.len() as u64;
+        }
+        let mut idx = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&idx_path)
+            .ok()?;
+        let mut idx_bytes = Vec::new();
+        idx.read_to_end(&mut idx_bytes).ok()?;
+        let mut index = HashMap::new();
+        let idx_len;
+        if !pack_valid
+            || idx_bytes.len() < PACK_IDX_MAGIC.len()
+            || &idx_bytes[..PACK_IDX_MAGIC.len()] != PACK_IDX_MAGIC
+        {
+            idx.set_len(0).ok()?;
+            idx.seek(SeekFrom::Start(0)).ok()?;
+            idx.write_all(PACK_IDX_MAGIC).ok()?;
+            idx_len = PACK_IDX_MAGIC.len() as u64;
+        } else {
+            // A kill mid-append leaves a torn entry: the whole ones stand.
+            let entries = (idx_bytes.len() - PACK_IDX_MAGIC.len()) / PACK_IDX_ENTRY;
+            let whole = PACK_IDX_MAGIC.len() + entries * PACK_IDX_ENTRY;
+            if idx_bytes.len() > whole {
+                idx.set_len(whole as u64).ok()?;
+            }
+            for entry in idx_bytes[PACK_IDX_MAGIC.len()..whole].chunks_exact(PACK_IDX_ENTRY) {
+                let Ok(key) = <[u8; 16]>::try_from(&entry[..16]) else { continue };
+                let Ok(offset) = <[u8; 8]>::try_from(&entry[16..24]) else { continue };
+                let Ok(len) = <[u8; 4]>::try_from(&entry[24..28]) else { continue };
+                let Ok(crc32) = <[u8; 4]>::try_from(&entry[28..32]) else { continue };
+                let offset = u64::from_le_bytes(offset);
+                let len = u32::from_le_bytes(len);
+                let end = offset
+                    .checked_add(PACK_REC_HEADER as u64)
+                    .and_then(|at| at.checked_add(u64::from(len)));
+                if offset >= PACK_MAGIC.len() as u64 && end.is_some_and(|end| end <= pack_len) {
+                    // The last entry of a key wins.
+                    index.insert(key, PackLoc { offset, len, crc32: u32::from_le_bytes(crc32) });
+                }
+            }
+            idx_len = whole as u64;
+        }
+        let read = std::fs::File::open(&pack_path).ok()?;
+        Some(Pack {
+            index: Mutex::new(index),
+            writer: Mutex::new(PackWriter { pack, idx, pack_len, idx_len }),
+            read,
+        })
+    }
+
+    fn contains(&self, key: &[u8; 16]) -> bool {
+        self.index.lock().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+    }
+
+    /// The record of `key`, verified; a damaged one leaves the index, so the
+    /// loose file is read in its place.
+    fn read(&self, key: &[u8; 16]) -> PackRead {
+        let loc = {
+            let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            index.get(key).copied()
+        };
+        let Some(loc) = loc else { return PackRead::Miss };
+        let total = PACK_REC_HEADER + loc.len as usize;
+        let mut record = vec![0u8; total];
+        if seek_read_exact(&self.read, loc.offset, &mut record).is_ok()
+            && &record[..4] == PACK_REC_MAGIC
+            && &record[4..20] == key
+            && u32::from_le_bytes(record[20..24].try_into().unwrap_or_default()) == loc.len
+            && u32::from_le_bytes(record[24..28].try_into().unwrap_or_default()) == loc.crc32
+            && zlib_rs::crc32::crc32(0, &record[PACK_REC_HEADER..]) == loc.crc32
+        {
+            return PackRead::Blob(Arc::from(&record[PACK_REC_HEADER..]));
+        }
+        self.index.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        PackRead::Damaged
+    }
+
+    /// Appends `blob` for the pipeline named `name`, unless it is there and
+    /// `replace` is false: the record, then its index entry, or neither.
+    fn store(&self, name: &str, blob: &[u8], replace: bool) -> std::io::Result<PackStore> {
+        let Some(key) = parse_hex::<16>(name) else { return Ok(PackStore::Unsupported) };
+        let Ok(len) = u32::try_from(blob.len()) else { return Ok(PackStore::Unsupported) };
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if !replace && self.contains(&key) {
+            return Ok(PackStore::AlreadyThere);
+        }
+        let crc32 = zlib_rs::crc32::crc32(0, blob);
+        let offset = writer.pack_len;
+        let began = Instant::now();
+        let mut record = Vec::with_capacity(PACK_REC_HEADER);
+        record.extend_from_slice(PACK_REC_MAGIC);
+        record.extend_from_slice(&key);
+        record.extend_from_slice(&len.to_le_bytes());
+        record.extend_from_slice(&crc32.to_le_bytes());
+        let written = writer.pack.seek(SeekFrom::Start(offset)).and_then(|_| {
+            writer.pack.write_all(&record)?;
+            writer.pack.write_all(blob)
+        });
+        if let Err(e) = written {
+            let _ = writer.pack.set_len(offset);
+            COUNTS.write.add(began.elapsed());
+            return Err(e);
+        }
+        let mut entry = [0u8; PACK_IDX_ENTRY];
+        entry[..16].copy_from_slice(&key);
+        entry[16..24].copy_from_slice(&offset.to_le_bytes());
+        entry[24..28].copy_from_slice(&len.to_le_bytes());
+        entry[28..32].copy_from_slice(&crc32.to_le_bytes());
+        let idx_at = writer.idx_len;
+        let indexed = writer.idx.seek(SeekFrom::Start(idx_at)).and_then(|_| writer.idx.write_all(&entry));
+        if let Err(e) = indexed {
+            let _ = writer.idx.set_len(idx_at);
+            let _ = writer.pack.set_len(offset);
+            COUNTS.write.add(began.elapsed());
+            return Err(e);
+        }
+        writer.pack_len += (PACK_REC_HEADER + blob.len()) as u64;
+        writer.idx_len += PACK_IDX_ENTRY as u64;
+        COUNTS.write.add(began.elapsed());
+        COUNTS.written.fetch_add(1, Relaxed);
+        COUNTS.written_bytes.fetch_add((PACK_REC_HEADER + blob.len()) as u64, Relaxed);
+        drop(writer);
+        self.index.lock().unwrap_or_else(|e| e.into_inner()).insert(key, PackLoc { offset, len, crc32 });
+        Ok(PackStore::Stored)
+    }
+}
+
+/// Reads exactly `buf.len()` bytes of `file` at `offset`.
+fn seek_read_exact(file: &std::fs::File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_read(buf, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "a blobs.pack record is cut short",
+                ));
+            }
+            offset += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.read_at(buf, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "a blobs.pack record is cut short",
+                ));
+            }
+            offset += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+}
+
+/// Whether entries go to the archive: in every run but tests, where the
+/// loose files' tests stand (`Pack` is exercised directly).
+#[cfg(test)]
+fn pack_enabled() -> bool {
+    false
+}
+
+/// Whether entries go to the archive: in every run but tests, where the
+/// loose files' tests stand (`Pack` is exercised directly).
+#[cfg(not(test))]
+fn pack_enabled() -> bool {
+    true
+}
+
+static PACK: OnceLock<Option<Pack>> = OnceLock::new();
+
+/// The archive, opened on first use, if the entries have a folder.
+fn pack() -> Option<&'static Pack> {
+    PACK.get_or_init(|| {
+        if !pack_enabled() {
+            return None;
+        }
+        let dir = entries()?;
+        let began = Instant::now();
+        match Pack::open(dir) {
+            Some(pack) => {
+                let entries = pack.index.lock().unwrap_or_else(|e| e.into_inner()).len();
+                tracing::debug!(
+                    dir = %dir.display(),
+                    entries,
+                    ms = began.elapsed().as_millis() as u64,
+                    "pipeline blobs: opened blobs.pack"
+                );
+                Some(pack)
+            }
+            None => {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    "pipeline blobs: blobs.pack could not be opened, entries are written loose"
+                );
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Puts `blob` in `blobs.pack` when the archive is open; `false` when it is
+/// not (tests), the name is not 32 hex digits, the blob is over 4 GiB, or
+/// the append failed, and the loose file is written as before.
+fn store_packed(name: &str, blob: &[u8], replace: bool) -> bool {
+    let Some(pack) = pack() else { return false };
+    match pack.store(name, blob, replace) {
+        Ok(PackStore::Stored | PackStore::AlreadyThere) => true,
+        Ok(PackStore::Unsupported) => false,
+        Err(e) => {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, Relaxed) {
+                tracing::warn!(
+                    error = %e,
+                    "pipeline blobs: an entry was not appended to blobs.pack, it is written loose"
+                );
+            }
+            false
+        }
+    }
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
@@ -493,6 +815,12 @@ pub(crate) fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
+    if let Some(pack) = pack()
+        && let Some(key) = parse_hex::<16>(name)
+        && pack.contains(&key)
+    {
+        return true;
+    }
     let Some(dir) = entries() else { return false };
     if let Some(key) = parse_hex(name) {
         return disk_index(dir).contains(&key);
@@ -510,22 +838,41 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in the archive, or
+/// as a loose file.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone());
     }
-    let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+    let found = read_entry(pack(), entries(), name);
+    COUNTS.read.add(began.elapsed());
+    found
+}
+
+/// `name` from the archive first, then the loose file a run before the
+/// archive kept (or one the archive could not take).
+fn read_entry(pack: Option<&Pack>, dir: Option<&Path>, name: &str) -> Found {
+    let mut damaged = false;
+    if let Some(pack) = pack
+        && let Some(key) = parse_hex::<16>(name)
+    {
+        match pack.read(&key) {
+            PackRead::Blob(blob) => return Found::Blob(blob),
+            PackRead::Damaged => damaged = true,
+            PackRead::Miss => {}
+        }
+    }
+    let Some(dir) = dir else { return if damaged { Found::Damaged } else { Found::Absent } };
+    let found = match std::fs::read(path_of(dir, name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if damaged { Found::Damaged } else { Found::Absent }
+        }
         Err(_) => Found::Damaged,
         Ok(bytes) => validated_payload(&bytes)
             .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
     };
-    COUNTS.read.add(began.elapsed());
     found
 }
 
@@ -978,7 +1325,9 @@ fn send(job: Job) -> bool {
                     |name, blob, replace| {
                         super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
                         if let Some(dir) = entries() {
-                            write(dir, disk_index(dir), &name, &blob, replace);
+                            if !store_packed(&name, &blob, replace) {
+                                write(dir, disk_index(dir), &name, &blob, replace);
+                            }
                         }
                         forget(&name, &blob);
                     },
@@ -1387,5 +1736,55 @@ mod tests {
         assert!(stopped, "the writer stops once its senders are gone");
         assert_eq!(gate.queued(), 0);
         assert!(peak.load(Relaxed) <= 8 * 1024, "never more queued than the cap");
+    }
+
+    #[test]
+    fn the_archive_round_trips_and_reads_legacy_loose_blobs() -> std::io::Result<()> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-blob-pack-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let pack = Pack::open(&root).expect("the archive opens");
+        let packed = "00112233445566778899aabbccddeeff";
+        let packed_blob = b"packed blob payload that must round trip through blobs.pack and its index";
+        assert!(matches!(pack.store(packed, packed_blob, false), Ok(PackStore::Stored)));
+        assert!(pack.contains(&parse_hex(packed).unwrap()));
+        match read_entry(Some(&pack), Some(&root), packed) {
+            Found::Blob(blob) => assert_eq!(&blob[..], packed_blob),
+            _ => panic!("the packed blob was not read"),
+        }
+        // A later record of the key wins (the host refused the first blob).
+        let replaced_blob = b"replacement payload after the host refused the first blob";
+        assert!(matches!(pack.store(packed, replaced_blob, true), Ok(PackStore::Stored)));
+        match read_entry(Some(&pack), Some(&root), packed) {
+            Found::Blob(blob) => assert_eq!(&blob[..], replaced_blob),
+            _ => panic!("the replacement blob was not read"),
+        }
+        // A loose blob from a run before the archive still reads.
+        let loose = "fedcba9876543210fedcba9876543210";
+        let loose_blob = b"legacy loose blob kept from a run before the archive";
+        let index = DiskIndex::scan(&root);
+        write(&root, &index, loose, loose_blob, false);
+        match read_entry(Some(&pack), Some(&root), loose) {
+            Found::Blob(blob) => assert_eq!(&blob[..], loose_blob),
+            _ => panic!("the legacy loose blob was not read"),
+        }
+        // A torn index tail (a kill mid-append) is cut off and the whole
+        // entries still read.
+        drop(pack);
+        {
+            let mut idx = std::fs::OpenOptions::new().append(true).open(root.join(PACK_IDX_FILE))?;
+            idx.write_all(&[0xaa; 11])?;
+        }
+        let reopened = Pack::open(&root).expect("the archive reopens");
+        match read_entry(Some(&reopened), Some(&root), packed) {
+            Found::Blob(blob) => assert_eq!(&blob[..], replaced_blob),
+            _ => panic!("the packed blob was not read after a torn index tail"),
+        }
+        drop(reopened);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 }

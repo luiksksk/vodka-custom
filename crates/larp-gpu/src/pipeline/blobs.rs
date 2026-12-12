@@ -498,6 +498,51 @@ struct Pack {
 }
 
 impl Pack {
+    /// One-shot migration. Keep the loose files as fallback and never
+    /// supersede a newer driver blob already in the pack.
+    fn import_loose(&self, dir: &Path, index: &DiskIndex) -> std::io::Result<usize> {
+        let mut imported = 0;
+        for bucket in &index.0 {
+            let keys: Vec<_> = bucket.read().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+            for key in keys {
+                if self.contains(&key) {
+                    continue;
+                }
+                let name = format!("{:032x}", u128::from_be_bytes(key));
+                if let Found::Blob(blob) = read_entry(None, Some(dir), &name)
+                    && matches!(self.store(&name, &blob, false)?, PackStore::Stored)
+                {
+                    imported += 1;
+                }
+            }
+        }
+        Ok(imported)
+    }
+
+    #[cfg(windows)]
+    fn prefetch(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Foundation::CloseHandle, System::{Memory::*, Threading::GetCurrentProcess}};
+        let bytes = self.writer.lock().unwrap_or_else(|e| e.into_inner()).pack_len.min(768 << 20) as usize;
+        // SAFETY: the live pack file backs this read-only view. It is
+        // unmapped before publication so later appends can extend the file.
+        unsafe {
+            let map = CreateFileMappingW(self.read.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+            if map.is_null() {
+                return false;
+            }
+            let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, bytes);
+            CloseHandle(map);
+            if view.Value.is_null() {
+                return false;
+            }
+            let range = WIN32_MEMORY_RANGE_ENTRY { VirtualAddress: view.Value, NumberOfBytes: bytes };
+            let ok = PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0) != 0;
+            UnmapViewOfFile(view);
+            ok
+        }
+    }
+
     /// Opens the archive in `dir`, or makes it. A torn last index entry is
     /// cut off, and entries the pack's length cannot hold are not read. The
     /// next append writes over a record a kill cut short (the index never
@@ -716,6 +761,17 @@ fn pack() -> Option<&'static Pack> {
         let began = Instant::now();
         match Pack::open(dir) {
             Some(pack) => {
+                if std::env::var("LARP_IMPORT_LOOSE").as_deref() == Ok("1") {
+                    match pack.import_loose(dir, disk_index(dir)) {
+                        Ok(imported) => tracing::info!(imported, "pipeline blobs: imported loose entries"),
+                        Err(e) => tracing::warn!(%e, "pipeline blobs: import interrupted, originals retained"),
+                    }
+                }
+                #[cfg(windows)]
+                if std::env::var("LARP_PREFETCH_PACK").as_deref() == Ok("1") {
+                    let ok = pack.prefetch();
+                    tracing::info!(ok, "pipeline blobs: prefetch requested");
+                }
                 let entries = pack.index.lock().unwrap_or_else(|e| e.into_inner()).len();
                 tracing::debug!(
                     dir = %dir.display(),
@@ -1771,6 +1827,15 @@ mod tests {
             Found::Blob(blob) => assert_eq!(&blob[..], loose_blob),
             _ => panic!("the legacy loose blob was not read"),
         }
+        let invalid = "fedcba9876543210fedcba9876543211";
+        std::fs::write(path_of(&root, invalid), vec![0; HEADER + 10])?;
+        let scan = DiskIndex::scan(&root);
+        assert_eq!(pack.import_loose(&root, &scan)?, 1);
+        assert_eq!(pack.import_loose(&root, &scan)?, 0);
+        assert!(path_of(&root, loose).exists());
+        assert!(matches!(read_entry(Some(&pack), None, loose), Found::Blob(b) if &*b == loose_blob));
+        #[cfg(windows)]
+        assert!(pack.prefetch());
         // A torn index tail (a kill mid-append) is cut off and the whole
         // entries still read.
         drop(pack);

@@ -6809,6 +6809,28 @@ impl Host {
         DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
     }
 
+    pub(crate) fn supports_shading_rate(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            if std::env::var_os("LARP_VRS").is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off")) {
+                tracing::info!(supported = false, "host device: per-draw shading rate disabled by LARP_VRS");
+                return false;
+            }
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: the buffer matches the queried feature.
+            let ok = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS6,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                ).is_ok()
+            };
+            let supported = ok && options.VariableShadingRateTier != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+            tracing::info!(supported, "host device: per-draw shading rate");
+            supported
+        })
+    }
+
     /// Whether the host GPU supports the depth bounds test; logged once.
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();

@@ -419,6 +419,7 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    shading_rate: D3D12_SHADING_RATE,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -2732,6 +2733,7 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            shading_rate,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2806,6 +2808,7 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *shading_rate = D3D12_SHADING_RATE_1X1;
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -3368,6 +3371,16 @@ impl State {
         }
     }
 
+    pub(crate) fn set_shading_rate(&mut self, list: &HostList, rate: u32) {
+        let rate = base_rate(rate);
+        if self.shading_rate != rate {
+            self.shading_rate = rate;
+            if !self.pending_replay {
+                apply_rate(list, rate);
+            }
+        }
+    }
+
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         let next = [min, max];
         if !self.pending_replay && self.depth_bounds.is_some_and(|cur| f32_array_eq(&cur, &next)) {
@@ -3454,6 +3467,7 @@ impl State {
         if let Some(reference) = self.stencil {
             crate::draw::stencil_ref(list, reference);
         }
+        apply_rate(list, self.shading_rate);
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
         }
@@ -8615,6 +8629,23 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     unsafe { list.list.OMSetStencilRef(reference) };
 }
 
+// Only the rates shared by both VRS tiers. Reset on unknown console hints.
+fn base_rate(rate: u32) -> D3D12_SHADING_RATE {
+    match rate {
+        1 => D3D12_SHADING_RATE_1X2,
+        4 => D3D12_SHADING_RATE_2X1,
+        5 => D3D12_SHADING_RATE_2X2,
+        _ => D3D12_SHADING_RATE_1X1,
+    }
+}
+
+fn apply_rate(list: &HostList, rate: D3D12_SHADING_RATE) {
+    if crate::host::host().is_some_and(|h| h.supports_shading_rate()) {
+        // SAFETY: graphics list on a VRS device. Default combiners use only the base rate.
+        unsafe { list.list7.RSSetShadingRate(rate, None) };
+    }
+}
+
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
@@ -8661,6 +8692,20 @@ mod tests {
         let mut slots = SingleSlots { heap: 4, remaining: 14..16 };
         assert_eq!(slots.take(5), None);
         assert_eq!(slots.take(4), None);
+    }
+
+    #[test]
+    fn shading_rate_rejects_unknown_hints_and_resets() {
+        for rate in [0, 1, 4, 5] {
+            assert_eq!(base_rate(rate).0, rate as i32);
+        }
+        for rate in [2, 3, 6, 9, u32::MAX] {
+            assert_eq!(base_rate(rate), D3D12_SHADING_RATE_1X1);
+        }
+        let mut state = State::default();
+        state.shading_rate = D3D12_SHADING_RATE_2X2;
+        state.reset(std::ptr::null());
+        assert_eq!(state.shading_rate, D3D12_SHADING_RATE_1X1);
     }
 
     #[test]

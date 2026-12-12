@@ -2149,7 +2149,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
-/// the pipeline; depth order and shading rate hints): any arguments,
+/// the pipeline; depth order hints): any arguments,
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
@@ -2196,6 +2196,9 @@ mod state {
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+    }
+    pub(super) extern "system" fn shading_rate(this: This, rate: u32) {
+        with_state(this, |list, s| s.set_shading_rate(list, rate));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state(this, |_, s| s.set_quad_mask(mask));
@@ -2843,7 +2846,7 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, state::shading_rate as *const ()),      // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
@@ -2965,6 +2968,18 @@ pub(crate) fn table_writing(i: u32) {
 /// keyed by the list until its submission, `crate::dlssfg`).
 pub(crate) fn submitted_as(this: This) -> This {
     if thin::on() { thin::submitted_as(this) } else { this }
+}
+
+#[test]
+fn shading_rate_is_recorded_on_direct_and_deferred_lists() {
+    for newer in [false, true] {
+        let slot = if newer { newer_slot(124) } else { 124 };
+        let direct = list_table(newer)[slot];
+        let deferred = thin::table(newer)[slot];
+        assert_ne!(direct, ignored_state as *const ());
+        assert_ne!(deferred, ignored_state as *const ());
+        assert_ne!(deferred, direct);
+    }
 }
 
 #[cfg(test)]

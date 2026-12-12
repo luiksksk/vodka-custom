@@ -1066,6 +1066,7 @@ macro_rules! plain {
 plain! {
     TOPOLOGY topology = state::topology, (v: u32);
     STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
+    SHADING_RATE shading_rate = state::shading_rate, (rate: u32);
     DEPTH_BOUNDS depth_bounds = state::depth_bounds, (min: f32, max: f32);
     QUAD_MASK quad_mask = state::quad_mask, (mask: u64);
     COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
@@ -1674,6 +1675,7 @@ const MINE: [(usize, *const ()); 56] = [
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
+    (124, shading_rate as *const ()),
     (127, dispatch_mesh as *const ()),
     (129, sync_cache as *const ()),
     (130, sync_wait as *const ()),
@@ -1683,7 +1685,6 @@ const MINE: [(usize, *const ()); 56] = [
     (33, super::ignored_state as *const ()),
     (34, super::ignored_state as *const ()),
     (73, super::ignored_state as *const ()),
-    (124, super::ignored_state as *const ()),
 ];
 
 #[cfg(test)]

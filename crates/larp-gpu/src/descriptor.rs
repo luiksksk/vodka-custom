@@ -914,10 +914,7 @@ impl Views {
         *current = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
         let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        record_end(&mut ended, i);
         stage::forgot(i, generation);
     }
 }
@@ -1387,7 +1384,7 @@ pub(crate) fn records_line(frames: f64) {
 }
 
 /// Table entries whose view a release ended ([`forget`]): the last
-/// [`ENDED_LOG`] of them as (count after it, entry), and in [`ENDED_COUNT`]
+/// [`heap_log_limits`] of them as (count after it, entry), and in [`ENDED_COUNT`]
 /// how many there were. For what keeps, from one frame to the next, what a
 /// slot's view reads without a draw naming the slot (`crate::draw`'s pass
 /// over the buffer views shaders pick by index): it hears of a release
@@ -1395,9 +1392,45 @@ pub(crate) fn records_line(frames: f64) {
 static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Entries [`ENDED`] keeps: after more releases than this between two asks,
-/// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+/// Release and copy-change history. Storage grows only as events arrive.
+fn heap_log_limits(fast: bool) -> (usize, usize) {
+    if fast { (65536, 32768) } else { (16384, 4096) }
+}
+
+pub(crate) fn fast_heap_pass() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| !std::env::var_os("LARP_HEAP_PASS_FAST").is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off")))
+}
+
+fn record_end(ended: &mut std::collections::VecDeque<(u64, u32)>, i: u32) {
+    let count = ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    push_event(ended, (count, i), heap_log_limits(fast_heap_pass()).0);
+}
+
+fn push_event<T>(log: &mut std::collections::VecDeque<T>, event: T, limit: usize) {
+    if log.len() == limit {
+        log.pop_front();
+    }
+    log.push_back(event);
+}
+
+#[test]
+fn heap_logs_keep_streaming_bursts_and_bound_history() {
+    let (ends, changes) = heap_log_limits(true);
+    let (old_ends, old_changes) = heap_log_limits(false);
+    for (limit, burst) in [(ends, 20_000), (changes, 6_000), (old_ends, 16_384), (old_changes, 4_096)] {
+        let mut events = std::collections::VecDeque::new();
+        for count in 1..=burst {
+            push_event(&mut events, count, limit);
+        }
+        assert_eq!(events.front(), Some(&1));
+        for count in burst + 1..=limit + 1 {
+            push_event(&mut events, count, limit);
+        }
+        assert_eq!(events.front(), Some(&2));
+        assert_eq!(events.back(), Some(&(limit + 1)));
+    }
+}
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -1455,11 +1488,7 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
-        // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        record_end(&mut ended, i);
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);

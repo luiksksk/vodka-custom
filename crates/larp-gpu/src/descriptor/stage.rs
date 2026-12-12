@@ -143,9 +143,6 @@ const SWEEP_FRAMES: u64 = 4;
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
-/// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -666,7 +663,7 @@ impl Drop for Live {
 }
 
 /// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// the last changes as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
@@ -685,10 +682,8 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        let (_, limit) = super::heap_log_limits(super::fast_heap_pass());
+        super::push_event(&mut log, (seq, start, end), limit);
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in

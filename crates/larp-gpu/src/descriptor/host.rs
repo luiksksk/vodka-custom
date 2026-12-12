@@ -113,9 +113,24 @@ pub(crate) enum By {
     Write,
     /// A draw that reads the slot through a table, or a pass for one.
     Draw,
+    /// The sweep records its own picks immediately.
+    HeapPass,
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
+}
+
+fn notify_pass(by: By, changed: bool) -> bool {
+    changed && by != By::HeapPass
+}
+
+#[test]
+fn heap_pass_does_not_enqueue_itself() {
+    assert!(!notify_pass(By::HeapPass, true));
+    for by in [By::Write, By::Draw, By::Drain] {
+        assert!(notify_pass(by, true));
+        assert!(!notify_pass(by, false));
+    }
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -1440,7 +1455,7 @@ impl HostHeap {
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    fn note_buffer(&self, index: u32, view: Option<&View>, by: By) {
         if self.sampler {
             return;
         }
@@ -1480,7 +1495,7 @@ impl HostHeap {
         if let Some(mirror) = &self.mirror {
             mirror.set_buffer(index, stride.is_some());
         }
-        if was {
+        if notify_pass(by, was) {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1794,7 +1809,7 @@ impl HostHeap {
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
-        let for_draw = by == By::Draw;
+        let for_draw = matches!(by, By::Draw | By::HeapPass);
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
         #[cfg(feature = "diagnostics")]
@@ -1946,11 +1961,11 @@ impl HostHeap {
                 made.set(0);
                 self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, by);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, by);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -2007,7 +2022,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), by);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or

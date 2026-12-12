@@ -4451,8 +4451,13 @@ impl State {
         // its slots at the next pass.
         let seq = crate::descriptor::stage::seq();
         let ended = crate::descriptor::ended_count();
-        let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
-        let entries = crate::descriptor::ended_in(picks.ended, ended);
+        let fast = crate::descriptor::fast_heap_pass();
+        let (changes, entries) = if fast && picks.passes == 0 {
+            // First use needs every slot regardless of either history.
+            (None, None)
+        } else {
+            (crate::descriptor::stage::changes_in(picks.seq, seq), crate::descriptor::ended_in(picks.ended, ended))
+        };
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
@@ -4517,6 +4522,10 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // This pass records the result below. Real writes still queue their
+        // changes under the slot lock, even while a pass is in flight.
+        use crate::descriptor::host::By;
+        let by = if fast { By::HeapPass } else { By::Draw };
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -4525,7 +4534,7 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let view = handle.and_then(|handle| host.mirror_by(index, handle, by));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4635,6 +4644,10 @@ impl State {
             }
         }
         pass.finish();
+        if started.elapsed().as_millis() >= 35 && std::env::var_os("LARP_HITCH_MS").is_some() {
+            tracing::info!(frame, fast, all, slots = slots.len(), ?why, copies = spans.len(),
+                ms = started.elapsed().as_millis() as u64, "heap buffer pass");
+        }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);

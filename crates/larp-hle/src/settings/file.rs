@@ -141,9 +141,9 @@ pub(super) fn when(when: When) -> String {
     }
 }
 
-/// The file as it is written when there is none: every option at its
-/// default, which leaves the title's own values.
-pub(super) fn default_text() -> String {
+/// Seed VRS only on explicit opt-in when creating a new profile.
+/// Existing files and subsequent F10 choices stay authoritative.
+pub(super) fn default_text(vrs: bool) -> String {
     let mut out = String::from(
         "; The compatibility layer's settings for this title: the title's graphics settings, which the
 ; console build has no menu for, and the layer's own options.
@@ -173,8 +173,19 @@ pub(super) fn default_text() -> String {
                 tail.push_str(&format!(" {var} wins over it."));
             }
             out.push_str(&format!("; {tail}\n"));
-            out.push_str(&format!("{} = default\n", s.key));
+            let value = if vrs && s.key == "vrs_enabled" { "on" } else { "default" };
+            out.push_str(&format!("{} = {value}\n", s.key));
         }
     }
     out
+}
+
+#[test]
+fn initial_vrs_only_changes_the_requested_f10_option() {
+    let plain = File::parse(&default_text(false));
+    assert!(plain.entries().all(|e| e.value == "default"));
+    let profile = File::parse(&default_text(true));
+    assert_eq!(profile.entries().count(), plain.entries().count());
+    let overrides: Vec<_> = profile.entries().filter(|e| e.value != "default").map(|e| (e.key, e.value)).collect();
+    assert_eq!(overrides, [("vrs_enabled", "on")]);
 }

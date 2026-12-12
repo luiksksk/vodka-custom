@@ -328,7 +328,7 @@ pub fn load(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let text = file::default_text();
+            let text = file::default_text(std::env::var("LARP_VRS").as_deref() == Ok("1"));
             match save(&path, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",
